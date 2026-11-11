@@ -30,6 +30,9 @@ class Config:
     # token, so a big value costs GPU memory and gather time. A request
     # whose context grows past this length falls back to the eager path.
     graph_max_seq_len: int = 512
+    # Explicit paged-KV block count. ``None`` keeps the CUDA auto-sizing
+    # path; non-CUDA devices must set it.
+    num_blocks: int | None = None
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
