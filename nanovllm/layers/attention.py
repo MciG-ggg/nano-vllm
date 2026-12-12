@@ -142,33 +142,44 @@ def _gather_paged_kv_prefill(
 
 def _sdpa_varlen_prefill(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-    cu_seqlens_q: torch.Tensor, scale: float,
+    cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor, scale: float,
     num_heads: int, num_kv_heads: int,
 ) -> torch.Tensor:
-    """SDPA fallback for varlen prefill (no paged cache).
+    """SDPA fallback for varlen prefill over a paged KV cache.
 
-    q,k,v are flat [N, H, D] with cu_seqlens indicating per-sequence boundaries.
-    Runs SDPA per sequence; concatenates outputs.
+    ``q`` is packed by this step's query widths; ``k``/``v`` are packed by
+    each sequence's full prefix length (``cu_seqlens_k``). A chunked
+    prefill query sits in the middle of its sequence, so ``is_causal=True``
+    (top-left in torch's SDPA) is wrong: query row ``i`` must see every
+    key ``0..cached+i``. Build that offset mask per segment instead.
     """
-    n_q, n_k, n_v = q.shape[0], k.shape[0], v.shape[0]
+    n_k, n_v = k.shape[0], v.shape[0]
     assert n_k == n_v, f"k/v length mismatch: {n_k} vs {n_v}"
-    # Clamp stale bucket edges when Q/K/V disagree in length.
-    cu = [min(int(c), n_q, n_k) for c in cu_seqlens_q.cpu().tolist()]
+    cu_q = [int(c) for c in cu_seqlens_q.cpu().tolist()]
+    cu_k = [int(c) for c in cu_seqlens_k.cpu().tolist()]
+    assert len(cu_q) == len(cu_k), "q/k segment count mismatch"
     rep = num_heads // num_kv_heads
     outs = []
-    for i in range(len(cu) - 1):
-        s, e = cu[i], cu[i + 1]
-        if s >= e:
+    for i in range(len(cu_q) - 1):
+        qs, qe = cu_q[i], cu_q[i + 1]
+        ks, ke = cu_k[i], cu_k[i + 1]
+        width, seqlen_k = qe - qs, ke - ks
+        if width <= 0 or seqlen_k <= 0:
             continue
-        qi = q[s:e].transpose(0, 1)                       # [H_q, S, D]
-        ki = k[s:e].transpose(0, 1)                       # [H_kv, S, D]
-        vi = v[s:e].transpose(0, 1)
+        qi = q[qs:qe].transpose(0, 1)                       # [H_q, Lq, D]
+        ki = k[ks:ke].transpose(0, 1)                       # [H_kv, Lk, D]
+        vi = v[ks:ke].transpose(0, 1)
         if rep != 1:
             ki = ki.repeat_interleave(rep, dim=0)
             vi = vi.repeat_interleave(rep, dim=0)
+        # Query row i lives at sequence position ``seqlen_k - width + i``,
+        # so it may attend keys ``0..seqlen_k - width + i``.
+        mask = torch.arange(seqlen_k, device=q.device) <= (
+            seqlen_k - width + torch.arange(width, device=q.device)
+        )[:, None]
         oi = torch.nn.functional.scaled_dot_product_attention(
             qi.unsqueeze(0), ki.unsqueeze(0), vi.unsqueeze(0),
-            is_causal=True, scale=scale)
+            attn_mask=mask, is_causal=False, scale=scale)
         outs.append(oi.squeeze(0).transpose(0, 1).contiguous())   # [S, H_q, D]
     if not outs:
         return torch.empty((0, num_heads, q.shape[-1]), dtype=q.dtype, device=q.device)
@@ -230,15 +241,15 @@ class Attention(nn.Module):
                 # SDPA fallback path. Requires paged KV to be gathered into
                 # contiguous tensors first. Block size is fixed by the engine
                 # (see engine/config); default 256 matches nano-vllm's default.
-                block_size = getattr(context, 'block_size', 256)
                 if paged_prefill:
+                    block_size = k_cache.shape[1]
                     k_g, v_g = _gather_paged_kv_prefill(
                         k_cache, v_cache, context.block_tables,
                         context.cu_seqlens_k, block_size)
                 else:
                     k_g, v_g = k, v
                 o = _sdpa_varlen_prefill(
-                    q, k_g, v_g, context.cu_seqlens_q,
+                    q, k_g, v_g, context.cu_seqlens_q, context.cu_seqlens_k,
                     self.scale, self.num_heads, self.num_kv_heads)
         else:    # decode (one new token per sequence)
             if _HAS_FLASH_ATTN:
@@ -247,7 +258,7 @@ class Attention(nn.Module):
                                             block_table=context.block_tables,
                                             softmax_scale=self.scale, causal=True)
             else:
-                block_size = getattr(context, 'block_size', 256)
+                block_size = k_cache.shape[1]
                 k_cts, v_cts, valid = _gather_paged_kv_decode(
                     k_cache, v_cache, context.block_tables,
                     context.context_lens, block_size)

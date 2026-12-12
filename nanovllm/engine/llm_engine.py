@@ -54,21 +54,12 @@ class LLMEngine:
         have to guess which kind the round measured.
         """
         seqs = self.scheduler.schedule()
-        # A mixed batch runs in two forwards until the runner takes one
-        # unified varlen batch: prefills first, then decodes.
-        sampled: dict[int, int] = {}
-        prefill = [seq for seq in seqs if seq.is_prefill]
-        decode = [seq for seq in seqs if not seq.is_prefill]
-        for group, is_prefill in ((prefill, True), (decode, False)):
-            if not group:
-                continue
-            token_ids = self.model_runner.call("run", group, is_prefill)
-            sampled.update(
-                zip((seq.seq_id for seq in group), token_ids, strict=True)
-            )
-        num_prefill_tokens = sum(seq.num_scheduled_tokens for seq in prefill)
-        num_decode_tokens = len(decode)
-        self.scheduler.postprocess(seqs, [sampled[seq.seq_id] for seq in seqs])
+        num_prefill_tokens = sum(
+            seq.num_scheduled_tokens for seq in seqs if seq.is_prefill
+        )
+        num_decode_tokens = sum(1 for seq in seqs if not seq.is_prefill)
+        token_ids = self.model_runner.call("run", seqs)
+        self.scheduler.postprocess(seqs, token_ids)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_prefill_tokens, num_decode_tokens
 
