@@ -453,12 +453,26 @@ class ModelRunner:
         """Prepare one step and say which execution path it takes.
 
         Pure decode keeps ``prepare_decode`` so the captured CUDA graph
-        still serves it. Any batch with prefill rows goes through the
-        unified paged-varlen path (eager).
+        still serves it. A prefill-only batch whose prefixes are all empty
+        uses the legacy ``prepare_prefill`` path: it does not read the
+        paged cache, so it skips the per-sequence gather. Anything that
+        needs a cached prefix, or mixes prefill with decode, stays on the
+        unified paged-varlen path.
         """
         if self._is_pure_decode(seqs):
             input_ids, positions = self.prepare_decode(seqs)
             return input_ids, positions, False
+        # No decode row: this step only computes prompt positions.
+        if all(seq.is_prefill for seq in seqs):
+            if all(seq.num_cached_tokens == 0 for seq in seqs):
+                input_ids, positions = self.prepare_prefill(seqs)
+                assert get_context().block_tables is None, (
+                    "legacy prefill must not read the paged cache"
+                )
+                return input_ids, positions, True
+            input_ids, positions = self.prepare_mixed(seqs)
+            return input_ids, positions, True
+        # Mixed batch, or a real prefill that must read a cached prefix.
         if all(seq.block_table for seq in seqs):
             input_ids, positions = self.prepare_mixed(seqs)
             return input_ids, positions, True
