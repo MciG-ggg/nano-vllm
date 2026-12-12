@@ -1,15 +1,15 @@
 import atexit
 from dataclasses import fields
 from time import perf_counter
+
+import torch.multiprocessing as mp
+from nanovllm.config import Config
+from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.sequence import Sequence
+from nanovllm.sampling_params import SamplingParams
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
-import torch.multiprocessing as mp
-
-from nanovllm.config import Config
-from nanovllm.sampling_params import SamplingParams
-from nanovllm.engine.sequence import Sequence
-from nanovllm.engine.scheduler import Scheduler
-from nanovllm.engine.model_runner import ModelRunner
 
 
 class LLMEngine:
@@ -47,12 +47,30 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        """Run one scheduler round.
+
+        Returns ``(outputs, num_prefill_tokens, num_decode_tokens)``. A
+        mixed round reports both counts, so throughput accounting does not
+        have to guess which kind the round measured.
+        """
+        seqs = self.scheduler.schedule()
+        # A mixed batch runs in two forwards until the runner takes one
+        # unified varlen batch: prefills first, then decodes.
+        sampled: dict[int, int] = {}
+        prefill = [seq for seq in seqs if seq.is_prefill]
+        decode = [seq for seq in seqs if not seq.is_prefill]
+        for group, is_prefill in ((prefill, True), (decode, False)):
+            if not group:
+                continue
+            token_ids = self.model_runner.call("run", group, is_prefill)
+            sampled.update(
+                zip((seq.seq_id for seq in group), token_ids, strict=True)
+            )
+        num_prefill_tokens = sum(seq.num_scheduled_tokens for seq in prefill)
+        num_decode_tokens = len(decode)
+        self.scheduler.postprocess(seqs, [sampled[seq.seq_id] for seq in seqs])
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, num_tokens
+        return outputs, num_prefill_tokens, num_decode_tokens
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -66,17 +84,18 @@ class LLMEngine:
         pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
-        for prompt, sp in zip(prompts, sampling_params):
+        for prompt, sp in zip(prompts, sampling_params, strict=True):
             self.add_request(prompt, sp)
         outputs = {}
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
             t = perf_counter()
-            output, num_tokens = self.step()
-            if num_tokens > 0:
-                prefill_throughput = num_tokens / (perf_counter() - t)
-            else:
-                decode_throughput = -num_tokens / (perf_counter() - t)
+            output, num_prefill_tokens, num_decode_tokens = self.step()
+            elapsed = perf_counter() - t
+            if num_prefill_tokens:
+                prefill_throughput = num_prefill_tokens / elapsed
+            if num_decode_tokens:
+                decode_throughput = num_decode_tokens / elapsed
             pbar.set_postfix({
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
