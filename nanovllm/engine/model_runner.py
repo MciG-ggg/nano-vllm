@@ -107,6 +107,17 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        # prefill counts the whole eager return: prefill, enforce_eager, or bs>512.
+        self.graph_stats = {
+            "prefill": 0,
+            "window": 0,
+            "missing": 0,
+            "bs1": 0,
+            "bs2": 0,
+            "bs4": 0,
+            "bs8": 0,
+        }
+        self.capture_failed = []
         # Capturing bs 8/4/2/1 compiles one RMS specialization per bucket.
         # The default dynamo cache keeps 8 and then evicts the bs=1
         # reduction, so that graph's bridge row moves and the bs=1 output
@@ -331,6 +342,7 @@ class ModelRunner:
                 self.model(input_ids, positions, inputs_embeds=inputs_embeds)
             )
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+            self.graph_stats["prefill"] += 1
             return self.model.compute_logits(self.model(input_ids, positions))
         else:
             bs = input_ids.size(0)
@@ -340,13 +352,17 @@ class ModelRunner:
             # A longer context reads past the captured buffers, so it
             # falls back to the eager path.
             if context.s_max > self.graph_s_max:
+                self.graph_stats["window"] += 1
                 return self.model.compute_logits(self.model(input_ids, positions))
             # ``graph_bs`` may stop below ``bs`` when capture was capped
             # (``Config.max_capture_bs``). Fall back to eager instead of
             # raising StopIteration on the ``next()`` search.
             graph_bs = next((x for x in self.graph_bs if x >= bs), None)
             if graph_bs is None:
+                self.graph_stats["missing"] += 1
                 return self.model.compute_logits(self.model(input_ids, positions))
+            bucket = f"bs{graph_bs}"
+            self.graph_stats[bucket] = self.graph_stats.get(bucket, 0) + 1
             graph = self.graphs[graph_bs]
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
@@ -402,20 +418,33 @@ class ModelRunner:
         # so ``run_model`` sends it to the eager path.
         self.graph_s_max = s_max
 
-        for bs in reversed(self.graph_bs):
-            graph = torch.cuda.CUDAGraph()
+        # One bucket can fail without dropping buckets already captured.
+        # Eager only when every bucket failed.
+        buckets = tuple(self.graph_bs)
+        for bs in reversed(buckets):
             # Capture uses the full block-table capacity as the static
             # ``s_max``; valid mask still filters real positions per
             # replay.
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs], s_max=s_max)
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
-            with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
-            if self.graph_pool is None:
-                self.graph_pool = graph.pool()
-            self.graphs[bs] = graph
-            torch.cuda.synchronize()
-            reset_context()
+            try:
+                graph = torch.cuda.CUDAGraph()
+                set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs], s_max=s_max)
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+                with torch.cuda.graph(graph, self.graph_pool):
+                    outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
+                if self.graph_pool is None:
+                    self.graph_pool = graph.pool()
+                self.graphs[bs] = graph
+                torch.cuda.synchronize()
+            except Exception as exc:
+                self.graphs.pop(bs, None)
+                self.capture_failed.append(bs)
+                print(f"[nanovllm] CUDA graph capture failed for bs={bs} ({exc}); skipping bucket")
+            finally:
+                reset_context()
+        self.graph_bs = [bs for bs in buckets if bs in self.graphs]
+        if not self.graphs:
+            self.enforce_eager = True
+            print("[nanovllm] CUDA graph capture failed for every bucket; running eager")
 
         self.graph_vars = dict(
             input_ids=input_ids,
