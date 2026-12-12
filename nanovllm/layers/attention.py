@@ -45,6 +45,13 @@ def _next_pow2(n: int) -> int:
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
 
 
+def _host_ints(values):
+    """Host boundaries without a per-layer sync when a list is available."""
+    if isinstance(values, torch.Tensor):
+        return [int(c) for c in values.cpu().tolist()]
+    return [int(c) for c in values]
+
+
 def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor):
     N, num_heads, head_dim = key.shape
     D = num_heads * head_dim
@@ -117,7 +124,7 @@ def _gather_paged_kv_prefill(
     num_kv_heads = k_cache.shape[2]
     head_dim = k_cache.shape[3]
     device = k_cache.device
-    cu_cpu = cu_seqlens_k.cpu().tolist()
+    cu_cpu = _host_ints(cu_seqlens_k)
     total = cu_cpu[-1]
 
     out_k = torch.empty((total, num_kv_heads, head_dim), dtype=k_cache.dtype, device=device)
@@ -155,8 +162,8 @@ def _sdpa_varlen_prefill(
     """
     n_k, n_v = k.shape[0], v.shape[0]
     assert n_k == n_v, f"k/v length mismatch: {n_k} vs {n_v}"
-    cu_q = [int(c) for c in cu_seqlens_q.cpu().tolist()]
-    cu_k = [int(c) for c in cu_seqlens_k.cpu().tolist()]
+    cu_q = _host_ints(cu_seqlens_q)
+    cu_k = _host_ints(cu_seqlens_k)
     assert len(cu_q) == len(cu_k), "q/k segment count mismatch"
     rep = num_heads // num_kv_heads
     outs = []
@@ -241,15 +248,25 @@ class Attention(nn.Module):
                 # SDPA fallback path. Requires paged KV to be gathered into
                 # contiguous tensors first. Block size is fixed by the engine
                 # (see engine/config); default 256 matches nano-vllm's default.
+                cu_q = (
+                    context.cu_seqlens_q_host
+                    if context.cu_seqlens_q_host is not None
+                    else context.cu_seqlens_q
+                )
+                cu_k = (
+                    context.cu_seqlens_k_host
+                    if context.cu_seqlens_k_host is not None
+                    else context.cu_seqlens_k
+                )
                 if paged_prefill:
                     block_size = k_cache.shape[1]
                     k_g, v_g = _gather_paged_kv_prefill(
                         k_cache, v_cache, context.block_tables,
-                        context.cu_seqlens_k, block_size)
+                        cu_k, block_size)
                 else:
                     k_g, v_g = k, v
                 o = _sdpa_varlen_prefill(
-                    q, k_g, v_g, context.cu_seqlens_q, context.cu_seqlens_k,
+                    q, k_g, v_g, cu_q, cu_k,
                     self.scale, self.num_heads, self.num_kv_heads)
         else:    # decode (one new token per sequence)
             if _HAS_FLASH_ATTN:

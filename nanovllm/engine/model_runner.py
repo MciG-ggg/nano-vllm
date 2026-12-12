@@ -296,12 +296,25 @@ class ModelRunner:
             slot_mapping.extend(self._slot_mapping(seq, start, end))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
+        cu_q_host = list(cu_seqlens_q)
+        cu_k_host = list(cu_seqlens_k)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        set_context(
+            True,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            slot_mapping,
+            None,
+            block_tables,
+            cu_seqlens_q_host=cu_q_host,
+            cu_seqlens_k_host=cu_k_host,
+        )
         return input_ids, positions
 
     def prepare_mixed(self, seqs: list[Sequence]):
@@ -332,13 +345,26 @@ class ModelRunner:
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(end, max_seqlen_k)
             slot_mapping.extend(self._slot_mapping(seq, start, end))
+        cu_q_host = list(cu_seqlens_q)
+        cu_k_host = list(cu_seqlens_k)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        set_context(
+            True,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            slot_mapping,
+            None,
+            block_tables,
+            cu_seqlens_q_host=cu_q_host,
+            cu_seqlens_k_host=cu_k_host,
+        )
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
