@@ -107,6 +107,17 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        # Capturing bs 8/4/2/1 compiles one RMS specialization per bucket.
+        # The default dynamo cache keeps 8 and then evicts the bs=1
+        # reduction, so that graph's bridge row moves and the bs=1 output
+        # stops matching eager. 64 is the measured size that keeps the
+        # cap=1 bytes; a cap of 1 never fills the cache.
+        effective_capture_bs = min(
+            getattr(config, "max_capture_bs", 8), min(config.max_num_seqs, 512)
+        )
+        if not self.enforce_eager and effective_capture_bs > 1:
+            limit = torch._dynamo.config.cache_size_limit
+            torch._dynamo.config.cache_size_limit = max(limit, 64)
         self.graph_max_seq_len = config.graph_max_seq_len
         # The window the captured graphs serve. ``capture_cudagraph`` sets
         # it; a request that reaches past it runs eager.
