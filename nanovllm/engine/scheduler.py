@@ -60,13 +60,17 @@ class Scheduler:
         self.running.extendleft(reversed(decodes))
 
         # 2) admit waiting sequences with whatever budget is left. Every
-        # request may be chunked, not just the queue head.
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs and budget > 0:
-            seq = self.waiting[0]
+        # request may be chunked, not just the queue head. Walk the queue in
+        # order and skip a request that cannot allocate right now; vLLM does
+        # the same (its scheduler is explicitly not strict FCFS). Stopping
+        # conditions stay: no budget, no room, or queue exhausted.
+        for seq in list(self.waiting):
+            if len(scheduled_seqs) >= self.max_num_seqs or budget <= 0:
+                break
             if not seq.block_table:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
-                    break
+                    continue
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
@@ -77,7 +81,7 @@ class Scheduler:
             budget -= seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
-                self.waiting.popleft()
+                self.waiting.remove(seq)
                 self.running.append(seq)
             scheduled_seqs.append(seq)
 
