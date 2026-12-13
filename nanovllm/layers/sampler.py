@@ -44,6 +44,14 @@ class Sampler(nn.Module):
         repetition_penalty: float = 1.0,
     ) -> torch.Tensor:
         logits = logits.float()
+        if logits.is_inference():
+            # ``run_model`` is wrapped in ``torch.inference_mode()``, so its
+            # fp32 output can still be an inference tensor (``.float()`` on
+            # an fp32 tensor returns ``self``). The in-place ops below are
+            # illegal on such a tensor outside inference mode. Clone only
+            # that case: fp16/bf16 logits already get a normal fp32 copy
+            # from ``.float()``, so the CUDA path is byte-for-byte unchanged.
+            logits = logits.clone()
         if repetition_penalty != 1.0 and history is not None:
             uniq = torch.unique(history.to(logits.device))
             logits[..., uniq] /= repetition_penalty
