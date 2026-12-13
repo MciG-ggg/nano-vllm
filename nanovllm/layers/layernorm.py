@@ -19,7 +19,11 @@ class RMSNorm(nn.Module):
         x: torch.Tensor,
     ) -> torch.Tensor:
         orig_dtype = x.dtype
-        x = x.float()
+        # ``x.float()`` returns ``x`` itself when x is already fp32, and the
+        # in-place ops below would then destroy the caller's tensor. Copy
+        # explicitly; for fp16/bf16 the dtype change already copied, so this
+        # is bit-identical there.
+        x = x.to(torch.float32, copy=True)
         var = x.pow(2).mean(dim=-1, keepdim=True)
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)
@@ -32,8 +36,11 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_dtype = x.dtype
-        x = x.float().add_(residual.float())
-        residual = x.to(orig_dtype)
+        # Same fp32-aliasing hazard as rms_forward: copy x before the
+        # in-place add, and copy the residual so it never shares storage
+        # with the normalised output.
+        x = x.to(torch.float32, copy=True).add_(residual.float())
+        residual = x.to(orig_dtype, copy=True)
         var = x.pow(2).mean(dim=-1, keepdim=True)
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)
