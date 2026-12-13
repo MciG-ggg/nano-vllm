@@ -10,6 +10,7 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.layers.sampler import Sampler
 from nanovllm.models.registry import get_model_class
 from nanovllm.utils.context import set_context, get_context, reset_context
+from nanovllm.utils.dist_env import dist_backend_for_device, rendezvous_url
 from nanovllm.utils.loader import load_model
 
 
@@ -138,8 +139,8 @@ class ModelRunner:
         self.event = event
         self.device = device
 
-        backend = "nccl" if device == "cuda" else "hccl"
-        dist.init_process_group(backend, "tcp://localhost:2333", world_size=self.world_size, rank=rank)
+        backend = dist_backend_for_device(device)
+        dist.init_process_group(backend, rendezvous_url(), world_size=self.world_size, rank=rank)
         getattr(torch, device).set_device(rank)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
