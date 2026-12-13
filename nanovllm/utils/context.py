@@ -25,6 +25,11 @@ class Context:
     # ``.cpu().tolist()`` (two device->host syncs per layer).
     cu_seqlens_q_host: list[int] | None = None
     cu_seqlens_k_host: list[int] | None = None
+    # Host copies for decode. The Ascend backend needs the per-sequence
+    # length and first block id to size the fused call and to select its
+    # cache; reading them from the device tensors costs one sync per layer.
+    context_lens_host: list[int] | None = None
+    block_tables_host: list[list[int]] | None = None
 
 _CONTEXT = Context()
 
@@ -44,6 +49,8 @@ def set_context(
     *,
     cu_seqlens_q_host=None,
     cu_seqlens_k_host=None,
+    context_lens_host=None,
+    block_tables_host=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -58,6 +65,8 @@ def set_context(
         s_max=s_max,
         cu_seqlens_q_host=cu_seqlens_q_host,
         cu_seqlens_k_host=cu_seqlens_k_host,
+        context_lens_host=context_lens_host,
+        block_tables_host=block_tables_host,
     )
 
 def reset_context():

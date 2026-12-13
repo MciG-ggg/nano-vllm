@@ -382,12 +382,22 @@ class ModelRunner:
         # Python int inside the captured graph instead of forcing a
         # ``.item()`` sync. ``max(..., default=0)`` covers the empty batch.
         s_max = max(context_lens, default=0)
+        context_lens_host = list(context_lens)
+        block_tables_host = [list(seq.block_table) for seq in seqs]
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=(self.device == "cuda")).to(self.device, non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, s_max=s_max)
+        set_context(
+            False,
+            slot_mapping=slot_mapping,
+            context_lens=context_lens,
+            block_tables=block_tables,
+            s_max=s_max,
+            context_lens_host=context_lens_host,
+            block_tables_host=block_tables_host,
+        )
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
